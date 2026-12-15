@@ -1,0 +1,11 @@
+api_version = "2026-10"
+
+[[extensions]]
+name = "t:name"
+handle = "stock-status-home"
+uid = "d9549ed1-f5bc-a72c-0877-814b0ab43edfc18cc1af"
+type = "ui_extension"
+
+[[extensions.targeting]]
+module = "./src/AppHome.jsx"
+target = "admin.app.home.render"
