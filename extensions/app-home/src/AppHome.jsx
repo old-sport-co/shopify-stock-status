@@ -1,27 +1,32 @@
 import {render} from 'preact';
-import {useState, useEffect, useMemo, useCallback} from 'preact/hooks';
+import {useState, useEffect, useMemo, useCallback, useRef} from 'preact/hooks';
 
 const API_VERSION = '2026-10';
-const PAGE_SIZE = 50;
-const GQL_PAGE_SIZE = 40;
-const MAX_GQL_PAGES = 30;
-const STORAGE_KEY_THRESHOLD = 'stock_status_low_threshold';
+const VARIANTS_PER_PRODUCT = 15;
+const PRODUCTS_PAGE_SIZE_FAST = 40;
+const PRODUCTS_PAGE_SIZE_CONTEXTUAL = 18;
+const MAX_PRODUCT_PAGES = 25;
+const CACHE_KEY = 'stock_status_products_v2';
 
-const LOCATIONS_QUERY = `
-  query StockStatusLocations {
-    locations(first: 25, includeInactive: false) {
-      nodes {
-        id
-        name
-        isActive
-      }
+const AUD_FORMATTER = new Intl.NumberFormat('en-AU', {
+  style: 'currency',
+  currency: 'AUD',
+});
+
+const GRID_COLS =
+  '44px minmax(150px, 1.15fr) minmax(130px, 1fr) minmax(260px, 2.35fr) 92px 136px';
+
+const SHOP_CURRENCY_QUERY = `
+  query StockStatusShopCurrency {
+    shop {
+      currencyCode
     }
   }
 `;
 
-const VARIANTS_QUERY = `
-  query StockStatusVariants($first: Int!, $after: String) {
-    productVariants(first: $first, after: $after) {
+const PRODUCTS_QUERY_FAST = `
+  query StockStatusProductsFast($first: Int!, $after: String) {
+    products(first: $first, after: $after) {
       pageInfo {
         hasNextPage
         endCursor
@@ -30,36 +35,63 @@ const VARIANTS_QUERY = `
         id
         legacyResourceId
         title
-        sku
-        inventoryPolicy
-        product {
-          id
-          legacyResourceId
-          title
-          status
-          vendor
-          productType
-          featuredMedia {
-            preview {
-              image {
-                url
-                altText
-              }
+        status
+        featuredMedia {
+          preview {
+            image {
+              url
             }
           }
         }
-        inventoryItem {
-          id
-          tracked
-          inventoryLevels(first: 10) {
-            nodes {
-              location {
-                id
-                name
-              }
-              quantities(names: ["available", "on_hand", "committed", "incoming"]) {
-                name
-                quantity
+        variants(first: ${VARIANTS_PER_PRODUCT}) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            id
+            title
+            price
+            inventoryQuantity
+          }
+        }
+      }
+    }
+  }
+`;
+
+const PRODUCTS_QUERY_AU = `
+  query StockStatusProductsAU($first: Int!, $after: String) {
+    products(first: $first, after: $after) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        id
+        legacyResourceId
+        title
+        status
+        featuredMedia {
+          preview {
+            image {
+              url
+            }
+          }
+        }
+        variants(first: ${VARIANTS_PER_PRODUCT}) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            id
+            title
+            price
+            inventoryQuantity
+            contextualPricing(context: {country: AU}) {
+              price {
+                amount
               }
             }
           }
@@ -69,76 +101,96 @@ const VARIANTS_QUERY = `
   }
 `;
 
+const EXTRA_VARIANTS_QUERY_FAST = `
+  query ExtraVariantsFast($id: ID!, $after: String!) {
+    product(id: $id) {
+      variants(first: 50, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          title
+          price
+          inventoryQuantity
+        }
+      }
+    }
+  }
+`;
+
+const EXTRA_VARIANTS_QUERY_AU = `
+  query ExtraVariantsAU($id: ID!, $after: String!) {
+    product(id: $id) {
+      variants(first: 50, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          title
+          price
+          inventoryQuantity
+          contextualPricing(context: {country: AU}) {
+            price {
+              amount
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
 /**
- * @typedef {{ id: string, name: string, isActive: boolean }} LocationItem
- * @typedef {{ available: number, on_hand: number, committed: number, incoming: number }} QtyMap
- * @typedef {{ locationId: string, locationName: string, qty: QtyMap }} LocationLevel
+ * @typedef {{ size: string, quantity: number, price: number }} SizeStock
  * @typedef {{
  *   id: string,
  *   legacyId: string,
- *   productId: string,
- *   productLegacyId: string,
- *   productTitle: string,
- *   productStatus: string,
- *   vendor: string,
- *   productType: string,
- *   variantTitle: string,
- *   sku: string,
+ *   title: string,
+ *   family: string,
+ *   variant: string,
+ *   status: string,
  *   imageUrl: string | null,
- *   imageAlt: string,
- *   tracked: boolean,
- *   inventoryPolicy: string,
- *   levels: LocationLevel[],
- *   searchBlob: string,
- * }} StockRow
+ *   sizes: SizeStock[],
+ *   totalQuantity: number,
+ *   stockValue: number,
+ * }} ProductStockItem
+ * @typedef {'family' | 'variant' | 'totalQuantity' | 'stockValue'} SortKey
  */
 
 /**
- * @param {Array<{name: string, quantity: number}> | undefined} quantities
- * @returns {QtyMap}
+ * Split Shopify product title into Family and Variant (e.g. "Backless Mini Dress - Vintage White").
+ * @param {string} title
+ * @returns {{ family: string, variant: string }}
  */
-function parseQuantities(quantities) {
-  /** @type {QtyMap} */
-  const out = {available: 0, on_hand: 0, committed: 0, incoming: 0};
-  if (!quantities) return out;
-  for (const q of quantities) {
-    if (q.name === 'available') out.available = q.quantity;
-    else if (q.name === 'on_hand') out.on_hand = q.quantity;
-    else if (q.name === 'committed') out.committed = q.quantity;
-    else if (q.name === 'incoming') out.incoming = q.quantity;
+function splitTitle(title) {
+  const idx = title.indexOf(' - ');
+  if (idx !== -1) {
+    return {
+      family: title.slice(0, idx).trim(),
+      variant: title.slice(idx + 3).trim(),
+    };
   }
-  return out;
+  return {family: title.trim(), variant: ''};
 }
 
 /**
- * @param {StockRow} row
- * @param {string} locationFilter
- * @returns {QtyMap}
+ * @param {any} rawVariant
+ * @param {boolean} useContextualAU
+ * @returns {SizeStock}
  */
-function getEffectiveQty(row, locationFilter) {
-  /** @type {QtyMap} */
-  const totals = {available: 0, on_hand: 0, committed: 0, incoming: 0};
-  for (const lvl of row.levels) {
-    if (locationFilter !== 'all' && lvl.locationId !== locationFilter) continue;
-    totals.available += lvl.qty.available;
-    totals.on_hand += lvl.qty.on_hand;
-    totals.committed += lvl.qty.committed;
-    totals.incoming += lvl.qty.incoming;
-  }
-  return totals;
-}
-
-/**
- * @param {StockRow} row
- * @param {QtyMap} qty
- * @param {number} threshold
- * @returns {'untracked' | 'out' | 'low' | 'healthy'}
- */
-function getStockStatus(row, qty, threshold) {
-  if (!row.tracked) return 'untracked';
-  if (qty.available <= 0) return 'out';
-  if (qty.available <= threshold) return 'low';
-  return 'healthy';
+function parseVariant(rawVariant, useContextualAU) {
+  const rawPrice = useContextualAU
+    ? rawVariant?.contextualPricing?.price?.amount ?? rawVariant?.price
+    : rawVariant?.price;
+  const price = Number(rawPrice) || 0;
+  const quantity = Number(rawVariant?.inventoryQuantity) || 0;
+  const rawTitle = rawVariant?.title ?? '';
+  const size = rawTitle === 'Default Title' ? 'One Size' : rawTitle;
+  return {size, quantity, price};
 }
 
 /**
@@ -153,570 +205,450 @@ async function runGraphQL(query, variables) {
   return /** @type {any} */ (res.data);
 }
 
+/**
+ * @param {any} productNode
+ * @param {boolean} useContextualAU
+ * @returns {Promise<ProductStockItem>}
+ */
+async function buildProductItem(productNode, useContextualAU) {
+  const variantNodes = [...(productNode?.variants?.nodes ?? [])];
+  let vHasNext = Boolean(productNode?.variants?.pageInfo?.hasNextPage);
+  let vCursor = productNode?.variants?.pageInfo?.endCursor ?? null;
+
+  while (vHasNext && vCursor) {
+    const extra = await runGraphQL(
+      useContextualAU ? EXTRA_VARIANTS_QUERY_AU : EXTRA_VARIANTS_QUERY_FAST,
+      {id: productNode.id, after: vCursor},
+    );
+    const conn = extra?.product?.variants;
+    if (conn?.nodes?.length) {
+      variantNodes.push(...conn.nodes);
+    }
+    vHasNext = Boolean(conn?.pageInfo?.hasNextPage);
+    vCursor = conn?.pageInfo?.endCursor ?? null;
+  }
+
+  const sizes = variantNodes.map((v) => parseVariant(v, useContextualAU));
+  let totalQuantity = 0;
+  let stockValue = 0;
+  for (const s of sizes) {
+    const countable = Math.max(0, s.quantity);
+    totalQuantity += countable;
+    stockValue += countable * s.price;
+  }
+
+  const title = productNode?.title ?? 'Untitled';
+  const {family, variant} = splitTitle(title);
+
+  return {
+    id: productNode.id,
+    legacyId: String(productNode.legacyResourceId ?? ''),
+    title,
+    family,
+    variant,
+    status: productNode?.status ?? 'ACTIVE',
+    imageUrl: productNode?.featuredMedia?.preview?.image?.url ?? null,
+    sizes,
+    totalQuantity,
+    stockValue,
+  };
+}
+
 export default async () => {
-  render(<StockStatusApp />, document.body);
+  render(<StockDashboard />, document.body);
 };
 
-function StockStatusApp() {
-  const [locations, setLocations] = useState(/** @type {LocationItem[]} */ ([]));
-  const [rows, setRows] = useState(/** @type {StockRow[]} */ ([]));
+function StockDashboard() {
+  const [items, setItems] = useState(/** @type {ProductStockItem[]} */ ([]));
   const [loading, setLoading] = useState(true);
-  const [loadedCount, setLoadedCount] = useState(0);
-  const [truncated, setTruncated] = useState(false);
   const [error, setError] = useState(/** @type {string | null} */ (null));
-  const [lastUpdated, setLastUpdated] = useState(/** @type {string | null} */ (null));
+  const [groupByFamily, setGroupByFamily] = useState(true);
+  const [collapsed, setCollapsed] = useState(() => /** @type {Set<string>} */ (new Set()));
+  const [sortKey, setSortKey] = useState(/** @type {SortKey} */ ('stockValue'));
+  const [sortDesc, setSortDesc] = useState(true);
+  const fetchIdRef = useRef(0);
 
-  const [search, setSearch] = useState('');
-  const [locationFilter, setLocationFilter] = useState('all');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [productStatusFilter, setProductStatusFilter] = useState('ACTIVE');
-  const [sortBy, setSortBy] = useState('available_asc');
-  const [threshold, setThreshold] = useState(5);
-  const [page, setPage] = useState(0);
-
-  useEffect(() => {
-    (async () => {
-      try {
-        const saved = await shopify.storage.get(STORAGE_KEY_THRESHOLD);
-        if (typeof saved === 'number' && saved >= 0) {
-          setThreshold(saved);
-        } else if (typeof saved === 'string' && !Number.isNaN(Number(saved))) {
-          setThreshold(Math.max(0, Number(saved)));
-        }
-      } catch (_) {
-        // Ignore storage read errors
-      }
-    })();
-  }, []);
-
-  const updateThreshold = useCallback((/** @type {string} */ rawValue) => {
-    const parsed = Math.max(0, Math.floor(Number(rawValue) || 0));
-    setThreshold(parsed);
-    setPage(0);
-    shopify.storage.set(STORAGE_KEY_THRESHOLD, parsed).catch(() => {});
-  }, []);
-
-  const loadInventory = useCallback(async () => {
+  const fetchProducts = useCallback(async (/** @type {boolean} */ skipCache) => {
+    const currentFetchId = ++fetchIdRef.current;
     setLoading(true);
     setError(null);
-    setLoadedCount(0);
-    setTruncated(false);
     shopify.loading(true);
 
-    try {
-      const locData = await runGraphQL(LOCATIONS_QUERY);
-      /** @type {LocationItem[]} */
-      const activeLocations = (locData?.locations?.nodes ?? []).filter(
-        (/** @type {any} */ l) => l.isActive,
-      );
-      setLocations(activeLocations);
+    if (!skipCache) {
+      try {
+        const cached = /** @type {any} */ (await shopify.storage.get(CACHE_KEY));
+        if (
+          currentFetchId === fetchIdRef.current &&
+          cached &&
+          Array.isArray(cached.items) &&
+          cached.items.length > 0
+        ) {
+          setItems(cached.items);
+        }
+      } catch (_) {
+        // Ignore cache errors
+      }
+    }
 
-      /** @type {StockRow[]} */
+    try {
+      const shopData = await runGraphQL(SHOP_CURRENCY_QUERY);
+      const useContextualAU = shopData?.shop?.currencyCode !== 'AUD';
+      const query = useContextualAU ? PRODUCTS_QUERY_AU : PRODUCTS_QUERY_FAST;
+      const pageSize = useContextualAU ? PRODUCTS_PAGE_SIZE_CONTEXTUAL : PRODUCTS_PAGE_SIZE_FAST;
+
+      /** @type {ProductStockItem[]} */
       const collected = [];
       /** @type {string | null} */
       let cursor = null;
       let hasNext = true;
       let pageNum = 0;
 
-      while (hasNext && pageNum < MAX_GQL_PAGES) {
+      while (hasNext && pageNum < MAX_PRODUCT_PAGES) {
         pageNum += 1;
-        const data = await runGraphQL(VARIANTS_QUERY, {
-          first: GQL_PAGE_SIZE,
-          after: cursor,
-        });
-        const conn = data?.productVariants;
+        const data = await runGraphQL(query, {first: pageSize, after: cursor});
+        if (currentFetchId !== fetchIdRef.current) return;
+
+        const conn = data?.products;
         const nodes = conn?.nodes ?? [];
+        const batch = await Promise.all(
+          nodes.map((/** @type {any} */ node) => buildProductItem(node, useContextualAU)),
+        );
+        if (currentFetchId !== fetchIdRef.current) return;
 
-        for (const v of nodes) {
-          const prod = v.product ?? {};
-          const img = prod.featuredMedia?.preview?.image;
-          const variantTitle = v.title === 'Default Title' ? '' : v.title || '';
-          const levels = (v.inventoryItem?.inventoryLevels?.nodes ?? []).map(
-            (/** @type {any} */ lvl) => ({
-              locationId: lvl.location?.id ?? '',
-              locationName: lvl.location?.name ?? 'Unknown',
-              qty: parseQuantities(lvl.quantities),
-            }),
-          );
-
-          collected.push({
-            id: v.id,
-            legacyId: String(v.legacyResourceId ?? ''),
-            productId: prod.id ?? '',
-            productLegacyId: String(prod.legacyResourceId ?? ''),
-            productTitle: prod.title ?? 'Untitled product',
-            productStatus: prod.status ?? 'ACTIVE',
-            vendor: prod.vendor ?? '',
-            productType: prod.productType ?? '',
-            variantTitle,
-            sku: v.sku ?? '',
-            imageUrl: img?.url ?? null,
-            imageAlt: img?.altText ?? prod.title ?? '',
-            tracked: Boolean(v.inventoryItem?.tracked),
-            inventoryPolicy: v.inventoryPolicy ?? 'DENY',
-            levels,
-            searchBlob: [
-              prod.title,
-              variantTitle,
-              v.sku,
-              prod.vendor,
-              prod.productType,
-            ]
-              .filter(Boolean)
-              .join(' ')
-              .toLowerCase(),
-          });
+        collected.push(...batch);
+        // Stream results immediately on first load (when no cache was shown yet)
+        if (skipCache || pageNum === 1) {
+          setItems((prev) => (prev.length === 0 ? [...collected] : prev));
         }
 
-        setLoadedCount(collected.length);
         hasNext = Boolean(conn?.pageInfo?.hasNextPage);
         cursor = conn?.pageInfo?.endCursor ?? null;
       }
 
-      if (hasNext) {
-        setTruncated(true);
-      }
-
-      setRows(collected);
-      setLastUpdated(new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}));
-      setPage(0);
+      if (currentFetchId !== fetchIdRef.current) return;
+      setItems(collected);
+      shopify.storage
+        .set(CACHE_KEY, {items: collected, updatedAt: Date.now()})
+        .catch(() => {});
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load inventory');
+      if (currentFetchId !== fetchIdRef.current) return;
+      setError(err instanceof Error ? err.message : 'Failed to load products');
     } finally {
-      setLoading(false);
-      shopify.loading(false);
+      if (currentFetchId === fetchIdRef.current) {
+        setLoading(false);
+        shopify.loading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    loadInventory();
-  }, [loadInventory]);
+    fetchProducts(false);
+  }, [fetchProducts]);
 
-  const scopedRows = useMemo(() => {
-    return rows
-      .filter((r) => {
-        if (productStatusFilter === 'ACTIVE') return r.productStatus === 'ACTIVE';
-        if (productStatusFilter === 'ACTIVE_DRAFT') {
-          return r.productStatus === 'ACTIVE' || r.productStatus === 'DRAFT';
-        }
-        return true;
-      })
-      .map((r) => {
-        const qty = getEffectiveQty(r, locationFilter);
-        const status = getStockStatus(r, qty, threshold);
-        return {row: r, qty, status};
-      });
-  }, [rows, productStatusFilter, locationFilter, threshold]);
+  const toggleSort = useCallback(
+    (/** @type {SortKey} */ key) => {
+      if (sortKey === key) {
+        setSortDesc((d) => !d);
+      } else {
+        setSortKey(key);
+        setSortDesc(key === 'stockValue' || key === 'totalQuantity');
+      }
+    },
+    [sortKey],
+  );
 
-  const summary = useMemo(() => {
-    let tracked = 0;
-    let out = 0;
-    let low = 0;
-    let healthy = 0;
-    let totalAvailable = 0;
-    let totalIncoming = 0;
+  const toggleFamily = useCallback((/** @type {string} */ family) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(family)) next.delete(family);
+      else next.add(family);
+      return next;
+    });
+  }, []);
 
-    for (const item of scopedRows) {
-      if (item.status === 'untracked') continue;
-      tracked += 1;
-      if (item.status === 'out') out += 1;
-      else if (item.status === 'low') low += 1;
-      else healthy += 1;
-      totalAvailable += Math.max(0, item.qty.available);
-      totalIncoming += Math.max(0, item.qty.incoming);
+  const totals = useMemo(() => {
+    let quantity = 0;
+    let stockValue = 0;
+    for (const item of items) {
+      quantity += item.totalQuantity;
+      stockValue += item.stockValue;
     }
-    return {tracked, out, low, healthy, totalAvailable, totalIncoming};
-  }, [scopedRows]);
+    return {quantity, stockValue};
+  }, [items]);
 
-  const filteredRows = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = scopedRows.filter(({row, qty, status}) => {
-      if (q && !row.searchBlob.includes(q)) return false;
-      if (statusFilter === 'out') return status === 'out';
-      if (statusFilter === 'low') return status === 'low';
-      if (statusFilter === 'attention') return status === 'out' || status === 'low';
-      if (statusFilter === 'healthy') return status === 'healthy';
-      if (statusFilter === 'incoming') return qty.incoming > 0;
-      if (statusFilter === 'untracked') return status === 'untracked';
-      return true;
+  const hasNonActive = useMemo(
+    () => items.some((item) => item.status !== 'ACTIVE'),
+    [items],
+  );
+
+  const sortedFlat = useMemo(() => {
+    const dir = sortDesc ? -1 : 1;
+    return [...items].sort((a, b) => {
+      if (sortKey === 'variant') return a.variant.localeCompare(b.variant) * dir;
+      if (sortKey === 'totalQuantity') return (a.totalQuantity - b.totalQuantity) * dir;
+      if (sortKey === 'stockValue') return (a.stockValue - b.stockValue) * dir;
+      return a.family.localeCompare(b.family) * dir || a.variant.localeCompare(b.variant);
+    });
+  }, [items, sortKey, sortDesc]);
+
+  const grouped = useMemo(() => {
+    /** @type {Map<string, ProductStockItem[]>} */
+    const map = new Map();
+    for (const item of items) {
+      let arr = map.get(item.family);
+      if (!arr) {
+        arr = [];
+        map.set(item.family, arr);
+      }
+      arr.push(item);
+    }
+
+    const dir = sortDesc ? -1 : 1;
+    /** @param {ProductStockItem} a @param {ProductStockItem} b */
+    const compareRow = (a, b) => {
+      if (sortKey === 'variant') return a.variant.localeCompare(b.variant) * dir;
+      if (sortKey === 'totalQuantity') return (a.totalQuantity - b.totalQuantity) * dir;
+      if (sortKey === 'stockValue') return (a.stockValue - b.stockValue) * dir;
+      return a.family.localeCompare(b.family) * dir || a.variant.localeCompare(b.variant);
+    };
+
+    const groups = Array.from(map.entries()).map(([family, rows]) => {
+      let totalQuantity = 0;
+      let stockValue = 0;
+      for (const r of rows) {
+        totalQuantity += r.totalQuantity;
+        stockValue += r.stockValue;
+      }
+      return {
+        family,
+        rows: [...rows].sort(compareRow),
+        totalQuantity,
+        stockValue,
+      };
     });
 
-    const sorted = [...list];
-    sorted.sort((a, b) => {
-      if (sortBy === 'available_asc') {
-        if (a.row.tracked !== b.row.tracked) return a.row.tracked ? -1 : 1;
-        return a.qty.available - b.qty.available || a.row.productTitle.localeCompare(b.row.productTitle);
-      }
-      if (sortBy === 'available_desc') {
-        return b.qty.available - a.qty.available || a.row.productTitle.localeCompare(b.row.productTitle);
-      }
-      if (sortBy === 'incoming_desc') {
-        return b.qty.incoming - a.qty.incoming || a.qty.available - b.qty.available;
-      }
-      if (sortBy === 'committed_desc') {
-        return b.qty.committed - a.qty.committed || a.qty.available - b.qty.available;
-      }
-      return (
-        a.row.productTitle.localeCompare(b.row.productTitle) ||
-        a.row.variantTitle.localeCompare(b.row.variantTitle)
-      );
+    groups.sort((a, b) => {
+      if (sortKey === 'totalQuantity') return (a.totalQuantity - b.totalQuantity) * dir;
+      if (sortKey === 'stockValue') return (a.stockValue - b.stockValue) * dir;
+      return a.family.localeCompare(b.family) * dir;
     });
-    return sorted;
-  }, [scopedRows, search, statusFilter, sortBy]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
-  const safePage = Math.min(page, totalPages - 1);
-  const visibleRows = filteredRows.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
-  const showLocationBreakdown = locations.length > 1 && locationFilter === 'all';
+    return groups;
+  }, [items, sortKey, sortDesc]);
+
+  /** @param {SortKey} key @param {string} label */
+  const renderSortLabel = (key, label) => {
+    const arrow = sortKey === key ? (sortDesc ? ' ↓' : ' ↑') : ' ↕';
+    return `${label}${arrow}`;
+  };
 
   return (
-    <s-page heading="Stock Status" inlineSize="large">
+    <s-page heading="Product Stock Dashboard" inlineSize="large">
       <s-button
         slot="primary-action"
         variant="primary"
         loading={loading}
         disabled={loading}
-        onClick={loadInventory}
+        onClick={() => fetchProducts(true)}
       >
         Refresh
       </s-button>
 
+      {/* Subtitle + Totals + Group toggle */}
+      <s-section accessibilityLabel="Summary and controls">
+        <s-stack direction="inline" justifyContent="space-between" alignItems="center" gap="base">
+          <s-text color="subdued">
+            Shopify product variants and their retail stock value in the Australian market (AUD)
+          </s-text>
+
+          <s-stack direction="inline" gap="base" alignItems="center">
+            <s-box padding="small base" border="base" borderRadius="base" background="subdued">
+              <s-stack direction="inline" gap="large" alignItems="center">
+                <s-stack direction="inline" gap="small-200" alignItems="center">
+                  <s-text color="subdued">Total units:</s-text>
+                  <s-text type="strong" fontVariantNumeric="tabular-nums">
+                    {totals.quantity.toLocaleString()}
+                  </s-text>
+                </s-stack>
+                <s-stack direction="inline" gap="small-200" alignItems="center">
+                  <s-text color="subdued">Total value:</s-text>
+                  <s-text type="strong" fontVariantNumeric="tabular-nums">
+                    {AUD_FORMATTER.format(totals.stockValue)}
+                  </s-text>
+                </s-stack>
+              </s-stack>
+            </s-box>
+
+            <s-button
+              variant={groupByFamily ? 'primary' : 'secondary'}
+              onClick={() => setGroupByFamily((v) => !v)}
+            >
+              Group by family
+            </s-button>
+          </s-stack>
+        </s-stack>
+      </s-section>
+
       {error && (
         <s-section>
-          <s-banner tone="critical" heading="Could not load inventory">
+          <s-banner tone="critical" heading="Error loading products">
             <s-paragraph>{error}</s-paragraph>
           </s-banner>
         </s-section>
       )}
 
-      {truncated && (
-        <s-section>
-          <s-banner tone="info">
-            Showing the first {rows.length} variants. Use search or add a server filter if your catalog exceeds {MAX_GQL_PAGES * GQL_PAGE_SIZE} variants.
-          </s-banner>
-        </s-section>
-      )}
-
-      {/* KPI Summary Strip */}
-      <s-section accessibilityLabel="Inventory summary">
-        <s-grid gridTemplateColumns="repeat(auto-fit, minmax(140px, 1fr))" gap="base">
-          <s-box padding="base" border="base" borderRadius="base" background="subdued">
-            <s-stack direction="block" gap="small-200">
-              <s-text color="subdued">Out of stock</s-text>
-              <s-stack direction="inline" gap="small-200" alignItems="center">
-                <s-heading>{summary.out}</s-heading>
-                <s-badge tone={summary.out > 0 ? 'critical' : 'neutral'}>≤ 0</s-badge>
-              </s-stack>
-              <s-link
-                href="#"
-                onClick={(e) => {
-                  e.preventDefault();
-                  setStatusFilter(statusFilter === 'out' ? 'all' : 'out');
-                  setPage(0);
-                }}
-              >
-                {statusFilter === 'out' ? 'Show all' : 'Filter'}
-              </s-link>
+      {/* Main Stock Table */}
+      <s-section padding="none" accessibilityLabel="Product stock table">
+        {/* Column Header Row */}
+        <s-box padding="small base" background="subdued">
+          <s-grid gridTemplateColumns={GRID_COLS} gap="small" alignItems="center">
+            <s-box />
+            <s-clickable onClick={() => toggleSort('family')}>
+              <s-text type="strong">{renderSortLabel('family', 'Family')}</s-text>
+            </s-clickable>
+            <s-clickable onClick={() => toggleSort('variant')}>
+              <s-text type="strong">{renderSortLabel('variant', 'Variant')}</s-text>
+            </s-clickable>
+            <s-text type="strong">Sizes / Stock</s-text>
+            <s-stack direction="inline" justifyContent="end">
+              <s-clickable onClick={() => toggleSort('totalQuantity')}>
+                <s-text type="strong">{renderSortLabel('totalQuantity', 'Total Units')}</s-text>
+              </s-clickable>
             </s-stack>
-          </s-box>
-
-          <s-box padding="base" border="base" borderRadius="base" background="subdued">
-            <s-stack direction="block" gap="small-200">
-              <s-text color="subdued">Low stock</s-text>
-              <s-stack direction="inline" gap="small-200" alignItems="center">
-                <s-heading>{summary.low}</s-heading>
-                <s-badge tone={summary.low > 0 ? 'warning' : 'neutral'}>1–{threshold}</s-badge>
-              </s-stack>
-              <s-link
-                href="#"
-                onClick={(e) => {
-                  e.preventDefault();
-                  setStatusFilter(statusFilter === 'low' ? 'all' : 'low');
-                  setPage(0);
-                }}
-              >
-                {statusFilter === 'low' ? 'Show all' : 'Filter'}
-              </s-link>
+            <s-stack direction="inline" justifyContent="end">
+              <s-clickable onClick={() => toggleSort('stockValue')}>
+                <s-text type="strong">{renderSortLabel('stockValue', 'Stock Value (AUD)')}</s-text>
+              </s-clickable>
             </s-stack>
-          </s-box>
-
-          <s-box padding="base" border="base" borderRadius="base" background="subdued">
-            <s-stack direction="block" gap="small-200">
-              <s-text color="subdued">In stock</s-text>
-              <s-stack direction="inline" gap="small-200" alignItems="center">
-                <s-heading>{summary.healthy}</s-heading>
-                <s-badge tone="success">&gt; {threshold}</s-badge>
-              </s-stack>
-              <s-link
-                href="#"
-                onClick={(e) => {
-                  e.preventDefault();
-                  setStatusFilter(statusFilter === 'healthy' ? 'all' : 'healthy');
-                  setPage(0);
-                }}
-              >
-                {statusFilter === 'healthy' ? 'Show all' : 'Filter'}
-              </s-link>
-            </s-stack>
-          </s-box>
-
-          <s-box padding="base" border="base" borderRadius="base" background="subdued">
-            <s-stack direction="block" gap="small-200">
-              <s-text color="subdued">Total available</s-text>
-              <s-heading>{summary.totalAvailable.toLocaleString()}</s-heading>
-              <s-text color="subdued">{summary.tracked} tracked SKUs</s-text>
-            </s-stack>
-          </s-box>
-
-          <s-box padding="base" border="base" borderRadius="base" background="subdued">
-            <s-stack direction="block" gap="small-200">
-              <s-text color="subdued">Incoming units</s-text>
-              <s-stack direction="inline" gap="small-200" alignItems="center">
-                <s-heading>{summary.totalIncoming.toLocaleString()}</s-heading>
-                {summary.totalIncoming > 0 && <s-badge tone="info">PO / Transfer</s-badge>}
-              </s-stack>
-              <s-link
-                href="#"
-                onClick={(e) => {
-                  e.preventDefault();
-                  setStatusFilter(statusFilter === 'incoming' ? 'all' : 'incoming');
-                  setPage(0);
-                }}
-              >
-                {statusFilter === 'incoming' ? 'Show all' : 'Filter'}
-              </s-link>
-            </s-stack>
-          </s-box>
-        </s-grid>
-      </s-section>
-
-      {/* Filters */}
-      <s-section accessibilityLabel="Filters">
-        <s-grid gridTemplateColumns="repeat(auto-fit, minmax(170px, 1fr))" gap="base">
-          <s-search-field
-            label="Search"
-            placeholder="Product, variant, SKU, vendor..."
-            value={search}
-            onInput={(e) => {
-              setSearch(e.currentTarget.value ?? '');
-              setPage(0);
-            }}
-          />
-
-          <s-select
-            label="Location"
-            value={locationFilter}
-            onChange={(e) => {
-              setLocationFilter(e.currentTarget.value ?? 'all');
-              setPage(0);
-            }}
-          >
-            <s-option value="all" selected={locationFilter === 'all'}>
-              All locations ({locations.length})
-            </s-option>
-            {locations.map((loc) => (
-              <s-option key={loc.id} value={loc.id} selected={locationFilter === loc.id}>
-                {loc.name}
-              </s-option>
-            ))}
-          </s-select>
-
-          <s-select
-            label="Stock status"
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.currentTarget.value ?? 'all');
-              setPage(0);
-            }}
-          >
-            <s-option value="all" selected={statusFilter === 'all'}>All stock states</s-option>
-            <s-option value="attention" selected={statusFilter === 'attention'}>
-              Needs attention (Out + Low)
-            </s-option>
-            <s-option value="out" selected={statusFilter === 'out'}>Out of stock (≤ 0)</s-option>
-            <s-option value="low" selected={statusFilter === 'low'}>Low stock (1–{threshold})</s-option>
-            <s-option value="healthy" selected={statusFilter === 'healthy'}>In stock (&gt; {threshold})</s-option>
-            <s-option value="incoming" selected={statusFilter === 'incoming'}>Has incoming</s-option>
-            <s-option value="untracked" selected={statusFilter === 'untracked'}>Untracked</s-option>
-          </s-select>
-
-          <s-select
-            label="Product status"
-            value={productStatusFilter}
-            onChange={(e) => {
-              setProductStatusFilter(e.currentTarget.value ?? 'ACTIVE');
-              setPage(0);
-            }}
-          >
-            <s-option value="ACTIVE" selected={productStatusFilter === 'ACTIVE'}>Active only</s-option>
-            <s-option value="ACTIVE_DRAFT" selected={productStatusFilter === 'ACTIVE_DRAFT'}>
-              Active + Draft
-            </s-option>
-            <s-option value="ALL" selected={productStatusFilter === 'ALL'}>All products</s-option>
-          </s-select>
-
-          <s-select
-            label="Sort by"
-            value={sortBy}
-            onChange={(e) => {
-              setSortBy(e.currentTarget.value ?? 'available_asc');
-              setPage(0);
-            }}
-          >
-            <s-option value="available_asc" selected={sortBy === 'available_asc'}>
-              Available: Low → High
-            </s-option>
-            <s-option value="available_desc" selected={sortBy === 'available_desc'}>
-              Available: High → Low
-            </s-option>
-            <s-option value="title_asc" selected={sortBy === 'title_asc'}>Product A → Z</s-option>
-            <s-option value="incoming_desc" selected={sortBy === 'incoming_desc'}>
-              Incoming: High → Low
-            </s-option>
-            <s-option value="committed_desc" selected={sortBy === 'committed_desc'}>
-              Committed: High → Low
-            </s-option>
-          </s-select>
-
-          <s-number-field
-            label="Low stock threshold"
-            value={String(threshold)}
-            min={0}
-            step={1}
-            onChange={(e) => updateThreshold(e.currentTarget.value ?? '5')}
-          />
-        </s-grid>
-
-        <s-box paddingBlockStart="small">
-          <s-stack direction="inline" justifyContent="space-between" alignItems="center">
-            <s-text color="subdued">
-              {loading
-                ? `Loading inventory... (${loadedCount} variants loaded)`
-                : `Showing ${visibleRows.length} of ${filteredRows.length} matching variants (page ${safePage + 1} of ${totalPages})${lastUpdated ? ` · Updated ${lastUpdated}` : ''}`}
-            </s-text>
-            {(search || statusFilter !== 'all' || locationFilter !== 'all') && (
-              <s-link
-                href="#"
-                onClick={(e) => {
-                  e.preventDefault();
-                  setSearch('');
-                  setStatusFilter('all');
-                  setLocationFilter('all');
-                  setPage(0);
-                }}
-              >
-                Clear filters
-              </s-link>
-            )}
-          </s-stack>
+          </s-grid>
         </s-box>
-      </s-section>
 
-      {/* Stock Table */}
-      <s-section padding="none" accessibilityLabel="Stock levels table">
-        {loading && rows.length === 0 ? (
+        <s-divider />
+
+        {loading && items.length === 0 ? (
           <s-box padding="large">
             <s-stack direction="block" gap="small" alignItems="center">
               <s-spinner size="base" />
-              <s-text color="subdued">Loading inventory ({loadedCount} variants)...</s-text>
+              <s-text color="subdued">Loading products...</s-text>
             </s-stack>
           </s-box>
-        ) : visibleRows.length === 0 ? (
+        ) : items.length === 0 ? (
           <s-box padding="large">
-            <s-stack direction="block" gap="small" alignItems="center">
-              <s-heading>No matching variants</s-heading>
-              <s-text color="subdued">Try adjusting your search or filter settings.</s-text>
+            <s-stack direction="block" alignItems="center">
+              <s-text color="subdued">No products found.</s-text>
             </s-stack>
           </s-box>
-        ) : (
-          <s-table
-            loading={loading}
-            paginate={totalPages > 1}
-            hasPreviousPage={safePage > 0}
-            hasNextPage={safePage < totalPages - 1}
-            onPreviousPage={() => setPage((p) => Math.max(0, p - 1))}
-            onNextPage={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
-          >
-            <s-table-header-row>
-              <s-table-header listSlot="primary">Product / Variant</s-table-header>
-              <s-table-header>SKU</s-table-header>
-              <s-table-header>Status</s-table-header>
-              <s-table-header format="numeric">Available</s-table-header>
-              <s-table-header format="numeric">Committed</s-table-header>
-              <s-table-header format="numeric">On hand</s-table-header>
-              <s-table-header format="numeric">Incoming</s-table-header>
-              {showLocationBreakdown && <s-table-header>By location</s-table-header>}
-            </s-table-header-row>
-            <s-table-body>
-              {visibleRows.map(({row, qty, status}) => (
-                <s-table-row key={row.id}>
-                  <s-table-cell>
-                    <s-stack direction="inline" gap="small" alignItems="center">
-                      {row.imageUrl && (
-                        <s-thumbnail src={row.imageUrl} alt={row.imageAlt} size="small" />
-                      )}
-                      <s-stack direction="block" gap="none">
-                        <s-link href={`shopify:admin/products/${row.productLegacyId}`}>
-                          {row.productTitle}
-                        </s-link>
-                        {row.variantTitle && <s-text color="subdued">{row.variantTitle}</s-text>}
+        ) : groupByFamily ? (
+          grouped.map((group) => {
+            const isCollapsed = collapsed.has(group.family);
+            return (
+              <s-box key={group.family}>
+                <s-clickable
+                  background="subdued"
+                  padding="small base"
+                  inlineSize="100%"
+                  onClick={() => toggleFamily(group.family)}
+                >
+                  <s-stack
+                    direction="inline"
+                    justifyContent="space-between"
+                    alignItems="center"
+                    gap="base"
+                  >
+                    <s-stack direction="inline" gap="small-200" alignItems="center">
+                      <s-text color="subdued">{isCollapsed ? '▸' : '▾'}</s-text>
+                      <s-text type="strong">{group.family}</s-text>
+                      <s-text color="subdued">
+                        ({group.rows.length} {group.rows.length === 1 ? 'variant' : 'variants'})
+                      </s-text>
+                    </s-stack>
+
+                    <s-stack direction="inline" gap="large" alignItems="center">
+                      <s-stack direction="inline" gap="small-200" alignItems="center">
+                        <s-text color="subdued">Total units:</s-text>
+                        <s-text type="strong" fontVariantNumeric="tabular-nums">
+                          {group.totalQuantity.toLocaleString()}
+                        </s-text>
+                      </s-stack>
+                      <s-stack direction="inline" gap="small-200" alignItems="center">
+                        <s-text color="subdued">Subtotal:</s-text>
+                        <s-text type="strong" fontVariantNumeric="tabular-nums">
+                          {AUD_FORMATTER.format(group.stockValue)}
+                        </s-text>
                       </s-stack>
                     </s-stack>
-                  </s-table-cell>
+                  </s-stack>
+                </s-clickable>
+                <s-divider />
 
-                  <s-table-cell>
-                    <s-text color="subdued">{row.sku || '—'}</s-text>
-                  </s-table-cell>
-
-                  <s-table-cell>
-                    <s-stack direction="inline" gap="small-200">
-                      {status === 'out' && <s-badge tone="critical">Out of stock</s-badge>}
-                      {status === 'low' && <s-badge tone="warning">Low stock</s-badge>}
-                      {status === 'healthy' && <s-badge tone="success">In stock</s-badge>}
-                      {status === 'untracked' && <s-badge tone="neutral">Untracked</s-badge>}
-                      {row.inventoryPolicy === 'CONTINUE' && (
-                        <s-badge tone="info">Oversell</s-badge>
-                      )}
-                    </s-stack>
-                  </s-table-cell>
-
-                  <s-table-cell>
-                    <s-text>{row.tracked ? qty.available : '—'}</s-text>
-                  </s-table-cell>
-
-                  <s-table-cell>
-                    <s-text color={qty.committed > 0 ? 'base' : 'subdued'}>
-                      {row.tracked ? qty.committed : '—'}
-                    </s-text>
-                  </s-table-cell>
-
-                  <s-table-cell>
-                    <s-text color="subdued">{row.tracked ? qty.on_hand : '—'}</s-text>
-                  </s-table-cell>
-
-                  <s-table-cell>
-                    {qty.incoming > 0 ? (
-                      <s-badge tone="info">+{qty.incoming}</s-badge>
-                    ) : (
-                      <s-text color="subdued">0</s-text>
-                    )}
-                  </s-table-cell>
-
-                  {showLocationBreakdown && (
-                    <s-table-cell>
-                      <s-text color="subdued">
-                        {row.levels
-                          .map((l) => `${l.locationName}: ${l.qty.available}`)
-                          .join(' · ') || '—'}
-                      </s-text>
-                    </s-table-cell>
-                  )}
-                </s-table-row>
-              ))}
-            </s-table-body>
-          </s-table>
+                {!isCollapsed &&
+                  group.rows.map((item) => <ProductRow key={item.id} item={item} />)}
+              </s-box>
+            );
+          })
+        ) : (
+          sortedFlat.map((item) => <ProductRow key={item.id} item={item} />)
         )}
       </s-section>
+
+      {hasNonActive && (
+        <s-box paddingBlockStart="small">
+          <s-stack direction="inline" gap="small-200" alignItems="center">
+            <s-badge tone="neutral">Note</s-badge>
+            <s-text color="subdued">Includes draft/archived products from Shopify.</s-text>
+          </s-stack>
+        </s-box>
+      )}
     </s-page>
+  );
+}
+
+/** @param {{ item: ProductStockItem }} props */
+function ProductRow({item}) {
+  return (
+    <s-box>
+      <s-box padding="small base">
+        <s-grid gridTemplateColumns={GRID_COLS} gap="small" alignItems="center">
+          <s-box>
+            {item.imageUrl ? (
+              <s-thumbnail src={item.imageUrl} alt={item.title} size="small" />
+            ) : (
+              <s-box
+                inlineSize="40px"
+                blockSize="40px"
+                border="base"
+                borderRadius="small"
+                background="subdued"
+              />
+            )}
+          </s-box>
+
+          <s-link href={`shopify:admin/products/${item.legacyId}`}>
+            <s-text type="strong">{item.family}</s-text>
+          </s-link>
+
+          <s-text>{item.variant || '—'}</s-text>
+
+          <s-stack direction="inline" gap="small-200" alignItems="center">
+            {item.sizes.map((s) => (
+              <s-badge key={s.size} tone={s.quantity > 0 ? 'neutral' : 'critical'}>
+                {s.size}: {s.quantity}
+              </s-badge>
+            ))}
+          </s-stack>
+
+          <s-stack direction="inline" justifyContent="end">
+            <s-text fontVariantNumeric="tabular-nums">{item.totalQuantity.toLocaleString()}</s-text>
+          </s-stack>
+
+          <s-stack direction="inline" justifyContent="end">
+            <s-text type="strong" fontVariantNumeric="tabular-nums">
+              {AUD_FORMATTER.format(item.stockValue)}
+            </s-text>
+          </s-stack>
+        </s-grid>
+      </s-box>
+      <s-divider />
+    </s-box>
   );
 }
